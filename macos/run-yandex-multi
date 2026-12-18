@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+umask 077
+
+if [ "$#" -eq 0 ]; then
+    printf '%s\n' 'Provide at least one [name=]address@yandex.ru.' >&2
+    exit 64
+fi
+
+install_dir="$HOME/Library/Application Support/mcp-email"
+unset IMAP_HOST SMTP_HOST
+names='|'
+number=1
+for entry do
+    account=${entry#*=}
+    name=${entry%%=*}
+    case "$account" in
+        *[!A-Za-z0-9._@+-]*|@yandex.ru) exit 64 ;;
+        *@yandex.ru) ;;
+        *) printf '%s\n' 'Provide a full @yandex.ru mailbox address.' >&2; exit 64 ;;
+    esac
+    case "$name" in
+        ''|*[!A-Za-z0-9._@+-]*) exit 64 ;;
+    esac
+    case "$names" in
+        *"|$name|"*) printf '%s\n' 'Account names must be distinct.' >&2; exit 64 ;;
+    esac
+    names="$names$name|"
+    password=$("$install_dir/store-mail-password" read "$account")
+    prefix="ACCOUNT_${number}"
+    export "${prefix}_NAME=$name" \
+        "${prefix}_IMAP_HOST=imap.yandex.ru" "${prefix}_IMAP_PORT=993" \
+        "${prefix}_IMAP_USERNAME=$account" "${prefix}_IMAP_PASSWORD=$password" \
+        "${prefix}_SMTP_HOST=smtp.yandex.ru" "${prefix}_SMTP_PORT=465" \
+        "${prefix}_SMTP_USERNAME=$account" "${prefix}_SMTP_PASSWORD=$password"
+    unset password
+    number=$((number + 1))
+done
+
+unset "ACCOUNT_${number}_NAME"
+export CACHE_PATH="${CACHE_PATH:-$install_dir/yandex-multi-cache.db}" LOG_LEVEL=warn
+exec "$install_dir/mcp-email-server"
