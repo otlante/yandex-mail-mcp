@@ -13,6 +13,7 @@ import (
 type SearchOptions struct {
 	AccountID *int
 	FolderID  *int
+	Folder    string
 	Sender    *string
 	Recipient *string
 	Subject   *string
@@ -36,6 +37,12 @@ func (s *Store) Search(opts SearchOptions) ([]types.EmailSummary, error) {
 	if opts.FolderID != nil {
 		conditions = append(conditions, "e.folder_id = ?")
 		args = append(args, *opts.FolderID)
+	}
+	if opts.Folder != "" {
+		conditions = append(conditions, "f.path = ?")
+		args = append(args, opts.Folder)
+	} else {
+		conditions = append(conditions, "COALESCE(s.is_trash, 0) = 0")
 	}
 
 	if opts.Sender != nil {
@@ -89,10 +96,11 @@ func (s *Store) Search(opts SearchOptions) ([]types.EmailSummary, error) {
 	}
 
 	query := fmt.Sprintf(`
-		SELECT e.id, a.name, f.path, e.subject, e.sender_name, e.sender_email, e.date, e.body_text
+		SELECT e.id, e.uid, COALESCE(s.uid_validity, 0), a.name, f.path, e.subject, e.sender_name, e.sender_email, e.date, e.body_text
 		FROM emails e
 		JOIN accounts a ON e.account_id = a.id
 		JOIN folders f ON e.folder_id = f.id
+		LEFT JOIN folder_sync s ON s.folder_id = f.id
 		%s
 		ORDER BY e.date DESC
 		LIMIT ?
@@ -114,6 +122,8 @@ func (s *Store) Search(opts SearchOptions) ([]types.EmailSummary, error) {
 
 		err := rows.Scan(
 			&summary.ID,
+			&summary.UID,
+			&summary.UIDValidity,
 			&summary.AccountName,
 			&summary.FolderPath,
 			&summary.Subject,
@@ -147,7 +157,7 @@ func (s *Store) Search(opts SearchOptions) ([]types.EmailSummary, error) {
 		results = append(results, summary)
 	}
 
-	return results, nil
+	return results, rows.Err()
 }
 
 // SearchFTS performs a full-text search using FTS5

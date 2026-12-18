@@ -54,6 +54,7 @@ func (r *Registry) registerTools() {
 		NewGetDraftTool(r.config, r.emailManager, r.cacheStore, r.logger),
 		NewSendDraftTool(r.config, r.emailManager, r.cacheStore, r.logger),
 		NewDeleteDraftTool(r.config, r.emailManager, r.cacheStore, r.logger),
+		&TrashEmailTool{manager: r.emailManager},
 	}
 
 	for _, tool := range toolList {

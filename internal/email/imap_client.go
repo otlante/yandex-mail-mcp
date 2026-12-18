@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/emersion/go-imap"
@@ -35,7 +36,7 @@ func NewIMAPClient(cfg *config.AccountConfig) (*IMAPClient, error) {
 
 // Connect establishes a connection to the IMAP server
 func (c *IMAPClient) Connect() error {
-	if c.connected && c.client != nil {
+	if c.connected && c.client != nil && c.client.State() != imap.LogoutState {
 		return nil
 	}
 
@@ -51,6 +52,7 @@ func (c *IMAPClient) Connect() error {
 	}
 
 	c.client = cl
+	c.client.Timeout = 45 * time.Second
 
 	// Login
 	if err := c.client.Login(c.config.IMAPUsername, c.config.IMAPPassword); err != nil {
@@ -92,9 +94,13 @@ func (c *IMAPClient) ListFolders() ([]types.Folder, error) {
 
 	var folders []types.Folder
 	for m := range mailboxes {
+		if slices.Contains(m.Attributes, imap.NoSelectAttr) {
+			continue
+		}
 		folder := types.Folder{
-			Name: m.Name,
-			Path: m.Name,
+			Name:  m.Name,
+			Path:  m.Name,
+			Trash: slices.Contains(m.Attributes, imap.TrashAttr),
 		}
 		folders = append(folders, folder)
 	}
@@ -112,7 +118,7 @@ func (c *IMAPClient) GetFolderStatus(folderName string) (*imap.MailboxStatus, er
 		return nil, err
 	}
 
-	mbox, err := c.client.Select(folderName, false)
+	mbox, err := c.client.Select(folderName, true)
 	if err != nil {
 		return nil, fmt.Errorf("failed to select folder: %w", err)
 	}
@@ -120,25 +126,15 @@ func (c *IMAPClient) GetFolderStatus(folderName string) (*imap.MailboxStatus, er
 	return mbox, nil
 }
 
-// FetchEmails fetches emails from a folder
-func (c *IMAPClient) FetchEmails(folderName string, from, to uint32) ([]*types.Email, error) {
-	if err := c.Connect(); err != nil {
-		return nil, err
-	}
-
-	// Select folder
-	mbox, err := c.client.Select(folderName, false)
-	if err != nil {
-		return nil, fmt.Errorf("failed to select folder: %w", err)
-	}
-
+// fetchSelected fetches either the newest 100 messages or a bounded range of new UIDs.
+func (c *IMAPClient) fetchSelected(mbox *imap.MailboxStatus, previousUIDNext uint32) ([]*types.Email, error) {
 	if mbox.Messages == 0 {
 		return []*types.Email{}, nil
 	}
 
 	// Determine sequence range
 	seqSet := new(imap.SeqSet)
-	if from == 0 && to == 0 {
+	if previousUIDNext == 0 {
 		// Fetch recent emails (last 100 by default)
 		start := uint32(1)
 		if mbox.Messages > 100 {
@@ -146,7 +142,10 @@ func (c *IMAPClient) FetchEmails(folderName string, from, to uint32) ([]*types.E
 		}
 		seqSet.AddRange(start, mbox.Messages)
 	} else {
-		seqSet.AddRange(from, to)
+		if previousUIDNext >= mbox.UidNext {
+			return nil, nil
+		}
+		seqSet.AddRange(previousUIDNext, mbox.UidNext-1)
 	}
 
 	// Fetch messages (using RFC822 for full message content)
@@ -156,12 +155,19 @@ func (c *IMAPClient) FetchEmails(folderName string, from, to uint32) ([]*types.E
 	done := make(chan error, 1)
 
 	go func() {
+		if previousUIDNext != 0 {
+			done <- c.client.UidFetch(seqSet, items, messages)
+			return
+		}
 		done <- c.client.Fetch(seqSet, items, messages)
 	}()
 
 	var emails []*types.Email
 	for msg := range messages {
-		email := c.parseMessage(msg, folderName)
+		if msg.Uid == 0 || msg.Uid >= mbox.UidNext {
+			continue
+		}
+		email := c.parseMessage(msg, mbox.Name)
 		emails = append(emails, email)
 	}
 
@@ -170,6 +176,54 @@ func (c *IMAPClient) FetchEmails(folderName string, from, to uint32) ([]*types.E
 	}
 
 	return emails, nil
+}
+
+func (c *IMAPClient) selectedUIDs() ([]uint32, error) {
+	uids, err := c.client.UidSearch(imap.NewSearchCriteria())
+	return append([]uint32{}, uids...), err
+}
+
+func (c *IMAPClient) moveToTrash(folder string, uidValidity, uid uint32) (string, bool, error) {
+	folders, err := c.ListFolders()
+	if err != nil {
+		return "", false, err
+	}
+	trash := ""
+	for _, mailbox := range folders {
+		if mailbox.Trash {
+			if trash != "" {
+				return "", false, fmt.Errorf("server returned multiple Trash folders")
+			}
+			trash = mailbox.Path
+		}
+	}
+	if trash == "" || folder == trash {
+		return "", false, fmt.Errorf("a distinct Trash folder is required")
+	}
+	// go-imap falls back to a mailbox-wide EXPUNGE unless MOVE is advertised.
+	supported, err := c.client.Support("MOVE")
+	if err != nil {
+		return "", false, err
+	}
+	if !supported {
+		return "", false, fmt.Errorf("server does not support IMAP MOVE")
+	}
+	mbox, err := c.client.Select(folder, false)
+	if err != nil {
+		return "", false, err
+	}
+	if mbox.UidValidity != uidValidity {
+		return "", false, fmt.Errorf("folder UID validity changed, search for the message again")
+	}
+	criteria := imap.NewSearchCriteria()
+	criteria.Uid = new(imap.SeqSet)
+	criteria.Uid.AddNum(uid)
+	uids, err := c.client.UidSearch(criteria)
+	if err != nil || len(uids) == 0 {
+		return trash, false, err
+	}
+	err = c.client.UidMove(criteria.Uid, trash)
+	return trash, err == nil, err
 }
 
 // parseMessage parses an IMAP message into our Email type
@@ -415,7 +469,7 @@ func (c *IMAPClient) FetchEmailByUID(folder string, uid uint32) (*types.Email, e
 		return nil, err
 	}
 
-	if _, err := c.client.Select(folder, false); err != nil {
+	if _, err := c.client.Select(folder, true); err != nil {
 		return nil, fmt.Errorf("failed to select folder %s: %w", folder, err)
 	}
 

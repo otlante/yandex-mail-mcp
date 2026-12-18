@@ -29,6 +29,15 @@ CREATE TABLE IF NOT EXISTS folders (
 );
 
 -- Emails table
+CREATE TABLE IF NOT EXISTS folder_sync (
+    folder_id INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
+    uid_validity INTEGER NOT NULL,
+    uid_next INTEGER NOT NULL,
+    message_count INTEGER NOT NULL,
+    is_trash INTEGER NOT NULL,
+    revision INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS emails (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER NOT NULL,

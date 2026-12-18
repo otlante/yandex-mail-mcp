@@ -79,27 +79,12 @@ func (s *Store) UpsertFolder(accountID int, name, path string, messageCount int)
 			message_count = excluded.message_count,
 			last_synced = CURRENT_TIMESTAMP
 	`
-	result, err := s.cache.DB().Exec(query, accountID, name, path, messageCount)
-	if err != nil {
-		return 0, fmt.Errorf("failed to upsert folder: %w", err)
-	}
-
-	id, err := result.LastInsertId()
-	if err != nil {
-		// Get existing ID
-		var folderID int
-		err := s.cache.DB().QueryRow("SELECT id FROM folders WHERE account_id = ? AND path = ?", accountID, path).Scan(&folderID)
-		if err != nil {
-			return 0, fmt.Errorf("failed to get folder ID: %w", err)
-		}
-		return folderID, nil
-	}
-
-	return int(id), nil
+	var id int
+	err := s.cache.DB().QueryRow(query+" RETURNING id", accountID, name, path, messageCount).Scan(&id)
+	return id, err
 }
 
-// UpsertEmail upserts an email in the cache
-func (s *Store) UpsertEmail(email *types.Email) error {
+func upsertEmail(tx *sql.Tx, email *types.Email) error {
 	// Serialize recipients, headers, and flags
 	recipientsJSON, err := json.Marshal(email.Recipients)
 	if err != nil {
@@ -130,7 +115,7 @@ func (s *Store) UpsertEmail(email *types.Email) error {
 			flags = excluded.flags,
 			cached_at = CURRENT_TIMESTAMP
 	`
-	_, err = s.cache.DB().Exec(query,
+	_, err = tx.Exec(query,
 		email.AccountID,
 		email.FolderID,
 		email.UID,
@@ -150,6 +135,19 @@ func (s *Store) UpsertEmail(email *types.Email) error {
 	}
 
 	return nil
+}
+
+func (s *Store) UpdateEmailBody(email *types.Email) error {
+	headers, err := json.Marshal(email.Headers)
+	if err != nil {
+		return err
+	}
+	_, err = s.cache.DB().Exec(`
+		UPDATE emails SET body_text = ?, body_html = ?, headers = ?
+		WHERE id = ? AND account_id = ? AND folder_id = ? AND uid = ? AND message_id = ?
+	`, email.BodyText, email.BodyHTML, string(headers),
+		email.ID, email.AccountID, email.FolderID, email.UID, email.MessageID)
+	return err
 }
 
 // GetEmail retrieves an email by ID

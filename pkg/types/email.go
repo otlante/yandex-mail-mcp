@@ -35,6 +35,8 @@ type Email struct {
 // EmailSummary represents a summary of an email (for search results)
 type EmailSummary struct {
 	ID          int64     `json:"id"`
+	UID         uint32    `json:"uid"`
+	UIDValidity uint32    `json:"uid_validity"`
 	AccountName string    `json:"account_name"`
 	FolderPath  string    `json:"folder_path"`
 	Subject     string    `json:"subject"`
@@ -51,6 +53,7 @@ type Folder struct {
 	AccountName  string     `json:"account_name"`
 	Name         string     `json:"name"`
 	Path         string     `json:"path"`
+	Trash        bool       `json:"-"`
 	MessageCount int        `json:"message_count"`
 	LastSynced   *time.Time `json:"last_synced,omitempty"`
 }

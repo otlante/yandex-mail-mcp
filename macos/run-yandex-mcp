@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+umask 077
+
+account=${1:-}
+case "$account" in
+    *[!A-Za-z0-9._@+-]*|@yandex.ru) exit 64 ;;
+    *@yandex.ru) ;;
+    *) printf '%s\n' 'Provide a full @yandex.ru mailbox address.' >&2; exit 64 ;;
+esac
+
+install_dir="$HOME/Library/Application Support/mcp-email"
+export ACCOUNT_NAME=yandex
+export IMAP_HOST=imap.yandex.ru IMAP_PORT=993
+export SMTP_HOST=smtp.yandex.ru SMTP_PORT=465
+export IMAP_USERNAME="$account" SMTP_USERNAME="$account"
+IMAP_PASSWORD=$("$install_dir/store-mail-password" read "$account")
+export IMAP_PASSWORD SMTP_PASSWORD="$IMAP_PASSWORD"
+export CACHE_PATH="$install_dir/yandex-$account.db" LOG_LEVEL=warn
+exec "$install_dir/mcp-email-server"

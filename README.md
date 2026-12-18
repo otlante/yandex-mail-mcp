@@ -4,6 +4,8 @@
 
 A Model Context Protocol (MCP) server for handling SMTP/IMAP email operations. This server allows you to search past emails, send new emails, manage multiple email accounts, and work with drafts directly in your email client.
 
+This fork adds incremental IMAP refresh before search and moves regular messages to the server's Trash folder using IMAP MOVE. See the [Yandex Mail setup for T3 Code on macOS](macos/README.md).
+
 ## Features
 
 - **Search Emails**: Flexible search across all email fields (sender, recipient, subject, body, date range)

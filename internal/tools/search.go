@@ -37,7 +37,7 @@ func (t *SearchEmailsTool) Name() string {
 
 // Description returns the tool description
 func (t *SearchEmailsTool) Description() string {
-	return "Search cached emails with flexible filters (sender, recipient, subject, body, date range)"
+	return "Refresh and search emails by sender, recipient, subject, body or date. Trash is included only when requested by folder name."
 }
 
 // InputSchema returns the JSON schema for tool inputs
@@ -91,50 +91,8 @@ func (t *SearchEmailsTool) InputSchema() map[string]interface{} {
 func (t *SearchEmailsTool) Execute(params map[string]interface{}) (interface{}, error) {
 	opts := cache.SearchOptions{}
 
-	// Parse account_name
-	if accountName, ok := params["account_name"].(string); ok && accountName != "" {
-		accountID, err := t.cacheStore.GetAccountID(accountName)
-		if err != nil {
-			// Account might not be in cache yet, try to sync
-			if syncErr := t.emailManager.SyncAccount(accountName, ""); syncErr != nil {
-				return nil, fmt.Errorf("failed to sync account: %w", syncErr)
-			}
-			accountID, err = t.cacheStore.GetAccountID(accountName)
-			if err != nil {
-				return nil, fmt.Errorf("account not found: %s", accountName)
-			}
-		}
-		opts.AccountID = &accountID
-
-		// Check if account has cached emails, if not, sync
-		hasEmails, err := t.cacheStore.HasEmails(accountID)
-		if err != nil {
-			t.logger.WithError(err).Warn("Failed to check if account has emails")
-		} else if !hasEmails {
-			t.logger.WithField("account", accountName).Info("No cached emails found, syncing account")
-			if err := t.emailManager.SyncAccount(accountName, ""); err != nil {
-				t.logger.WithError(err).WithField("account", accountName).Warn("Failed to sync account for search")
-				// Continue with search even if sync fails
-			}
-		}
-	} else {
-		// No account specified, check if any emails are cached
-		hasAnyEmails, err := t.cacheStore.HasAnyEmails()
-		if err != nil {
-			t.logger.WithError(err).Warn("Failed to check if any emails are cached")
-		} else if !hasAnyEmails {
-			// Sync all accounts
-			t.logger.Info("No cached emails found, syncing all accounts")
-			for _, accountName := range t.config.AccountNames() {
-				if err := t.emailManager.SyncAccount(accountName, ""); err != nil {
-					t.logger.WithError(err).WithField("account", accountName).Warn("Failed to sync account")
-				}
-			}
-		}
-	}
-
-	// Parse folder (would need folder ID lookup, simplified for now)
-	// TODO: Implement folder name to ID lookup
+	accountName, _ := params["account_name"].(string)
+	opts.Folder, _ = params["folder"].(string)
 
 	// Parse sender
 	if sender, ok := params["sender"].(string); ok && sender != "" {
@@ -186,7 +144,21 @@ func (t *SearchEmailsTool) Execute(params map[string]interface{}) (interface{}, 
 		opts.Limit = t.config.SearchResultLimit
 	}
 
-	// Perform search
+	accounts := t.config.AccountNames()
+	if accountName != "" {
+		accountID, err := t.cacheStore.GetAccountID(accountName)
+		if err != nil {
+			return nil, err
+		}
+		opts.AccountID = &accountID
+		accounts = []string{accountName}
+	}
+	for _, name := range accounts {
+		if err := t.emailManager.SyncAccount(name, opts.Folder); err != nil {
+			return nil, fmt.Errorf("failed to refresh %s before search: %w", name, err)
+		}
+	}
+
 	results, err := t.cacheStore.Search(opts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to search emails: %w", err)
@@ -197,6 +169,8 @@ func (t *SearchEmailsTool) Execute(params map[string]interface{}) (interface{}, 
 	for i, email := range results {
 		emailList[i] = map[string]interface{}{
 			"id":           email.ID,
+			"uid":          email.UID,
+			"uid_validity": email.UIDValidity,
 			"account_name": email.AccountName,
 			"folder_path":  email.FolderPath,
 			"subject":      email.Subject,

@@ -95,20 +95,20 @@ func (t *GetEmailTool) Execute(params map[string]interface{}) (interface{}, erro
 				t.logger.WithError(err).Warn("Could not create IMAP client for re-fetch")
 			} else {
 				imapClient.SetLogger(t.logger)
+				defer imapClient.Close()
 
 				// Fetch the specific email
-				emails, err := imapClient.FetchEmails(cachedEmail.FolderPath, cachedEmail.UID, cachedEmail.UID)
+				fresh, err := imapClient.FetchEmailByUID(cachedEmail.FolderPath, cachedEmail.UID)
 				if err != nil {
 					t.logger.WithError(err).Warn("Could not re-fetch email from IMAP")
-				} else if len(emails) > 0 {
+				} else if fresh.MessageID == cachedEmail.MessageID {
 					// Update the cached email with the new body content
-					cachedEmail.BodyText = emails[0].BodyText
-					cachedEmail.BodyHTML = emails[0].BodyHTML
-					cachedEmail.Headers = emails[0].Headers
-					cachedEmail.Attachments = emails[0].Attachments
+					cachedEmail.BodyText = fresh.BodyText
+					cachedEmail.BodyHTML = fresh.BodyHTML
+					cachedEmail.Headers = fresh.Headers
+					cachedEmail.Attachments = fresh.Attachments
 
-					// Update cache using UpsertEmail
-					if err := t.cacheStore.UpsertEmail(cachedEmail); err != nil {
+					if err := t.cacheStore.UpdateEmailBody(cachedEmail); err != nil {
 						t.logger.WithError(err).Warn("Could not update email in cache")
 					} else {
 						t.logger.WithField("email_id", emailID).Info("Successfully re-fetched and updated email")

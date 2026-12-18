@@ -31,7 +31,7 @@ func main() {
 	// Set up logging
 	logger := logrus.New()
 	logger.SetFormatter(&logrus.JSONFormatter{})
-	logger.SetOutput(os.Stdout)
+	logger.SetOutput(os.Stderr)
 
 	// Load configuration
 	cfg, err := config.LoadConfig()
@@ -93,9 +93,7 @@ func main() {
 	// Run server in a goroutine
 	errChan := make(chan error, 1)
 	go func() {
-		if err := server.Run(ctx); err != nil {
-			errChan <- err
-		}
+		errChan <- server.Run(ctx)
 	}()
 
 	// Wait for shutdown signal or error
@@ -104,7 +102,9 @@ func main() {
 		logger.WithField("signal", sig).Info("Received shutdown signal")
 		cancel()
 	case err := <-errChan:
-		logger.WithError(err).Error("Server error")
+		if err != nil {
+			logger.WithError(err).Error("Server error")
+		}
 		cancel()
 	}
 

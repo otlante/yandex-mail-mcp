@@ -1,6 +1,7 @@
 package email
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/sirupsen/logrus"
@@ -59,65 +60,100 @@ func (m *Manager) SyncAccount(accountName string, folderName string) error {
 		}
 	}
 
-	// List folders if folderName is empty
-	if folderName == "" {
-		folders, err := account.IMAP.ListFolders()
-		if err != nil {
-			return fmt.Errorf("failed to list folders: %w", err)
+	folders, err := account.IMAP.ListFolders()
+	if err != nil {
+		return fmt.Errorf("failed to list folders: %w", err)
+	}
+	found := folderName == ""
+	var syncErr error
+	for _, folder := range folders {
+		if folderName != "" && folderName != folder.Path {
+			continue
 		}
-
-		// Sync all folders
-		for _, folder := range folders {
-			if err := m.syncFolder(account, accountID, folder.Name); err != nil {
-				m.logger.WithError(err).WithField("folder", folder.Name).Warn("Failed to sync folder")
-			}
-		}
-	} else {
-		// Sync specific folder
-		if err := m.syncFolder(account, accountID, folderName); err != nil {
-			return fmt.Errorf("failed to sync folder: %w", err)
+		found = true
+		if err := m.syncFolder(account, accountID, folder); err != nil {
+			syncErr = errors.Join(syncErr, fmt.Errorf("%s: %w", folder.Path, err))
 		}
 	}
-
-	return nil
+	if !found {
+		return fmt.Errorf("folder not found: %s", folderName)
+	}
+	return syncErr
 }
 
 // syncFolder syncs a single folder
-func (m *Manager) syncFolder(account *Account, accountID int, folderName string) error {
-	// Get folder status
-	status, err := account.IMAP.GetFolderStatus(folderName)
+func (m *Manager) syncFolder(account *Account, accountID int, folder types.Folder) error {
+	status, err := account.IMAP.GetFolderStatus(folder.Path)
 	if err != nil {
 		return fmt.Errorf("failed to get folder status: %w", err)
 	}
 
-	// Upsert folder in cache
-	folderID, err := m.store.UpsertFolder(accountID, folderName, folderName, int(status.Messages))
+	if status.UidValidity == 0 || status.UidNext == 0 {
+		return fmt.Errorf("server did not report UIDVALIDITY and UIDNEXT for %s", folder.Path)
+	}
+	folderID, err := m.store.UpsertFolder(accountID, folder.Name, folder.Path, int(status.Messages))
 	if err != nil {
 		return fmt.Errorf("failed to upsert folder: %w", err)
 	}
 
-	// Fetch emails (recent 100 by default)
-	emails, err := account.IMAP.FetchEmails(folderName, 0, 0)
+	previous, err := m.store.FolderState(folderID)
+	if err != nil {
+		return err
+	}
+	current := cache.FolderSync{
+		UIDValidity: status.UidValidity,
+		UIDNext:     status.UidNext,
+		Count:       status.Messages,
+		Trash:       folder.Trash,
+		Revision:    previous.Revision,
+	}
+	if previous == current {
+		return nil
+	}
+	if previous.UIDValidity == current.UIDValidity && previous.UIDNext > current.UIDNext {
+		return fmt.Errorf("mail folder changed during synchronization, retry the search")
+	}
+	var startUID uint32
+	if previous.UIDValidity == current.UIDValidity {
+		startUID = previous.UIDNext
+	}
+	emails, err := account.IMAP.fetchSelected(status, startUID)
 	if err != nil {
 		return fmt.Errorf("failed to fetch emails: %w", err)
 	}
 
-	// Store emails in cache
 	for _, email := range emails {
 		email.AccountID = accountID
 		email.FolderID = folderID
-		if err := m.store.UpsertEmail(email); err != nil {
-			m.logger.WithError(err).WithField("email_id", email.UID).Warn("Failed to cache email")
-		}
 	}
 
-	m.logger.WithFields(logrus.Fields{
-		"account": account.Config.Name,
-		"folder":  folderName,
-		"count":   len(emails),
-	}).Info("Synced folder")
+	var liveUIDs []uint32
+	if startUID != 0 && uint64(previous.Count)+uint64(len(emails)) != uint64(current.Count) {
+		liveUIDs, err = account.IMAP.selectedUIDs()
+		if err != nil {
+			return err
+		}
+	}
+	return m.store.SaveFolderSync(folderID, previous, current, emails, liveUIDs)
+}
 
-	return nil
+func (m *Manager) MoveToTrash(accountName, folder string, uidValidity, uid uint32) (string, bool, error) {
+	account, err := m.accountManager.GetAccount(accountName)
+	if err != nil {
+		return "", false, err
+	}
+	accountID, err := m.store.GetAccountID(accountName)
+	if err != nil {
+		return "", false, err
+	}
+	trash, moved, err := account.IMAP.moveToTrash(folder, uidValidity, uid)
+	if err != nil {
+		return "", false, err
+	}
+	if err := m.store.RemoveMovedEmail(accountID, folder, uidValidity, uid); err != nil {
+		return trash, moved, fmt.Errorf("IMAP operation completed, but refreshing the local cache failed: %w", err)
+	}
+	return trash, moved, nil
 }
 
 // SendEmail sends an email
